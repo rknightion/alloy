@@ -36,6 +36,8 @@ type tokenManager struct {
 	retryBackoff  backoff.Config
 	getter        getTokenFunc
 	onStateChange chan struct{} // Written to when cli or token changes.
+	replaceLeased chan struct{} // Written to when a leased token must be replaced.
+	onReplaced    func()        // Optional. Called when an expiring token was replaced.
 
 	readCounter    prometheus.Counter
 	refreshCounter prometheus.Counter
@@ -59,6 +61,10 @@ type tokenManagerOptions struct {
 
 	Client          *vault.Client
 	RefreshInterval time.Duration
+
+	// OnReplaced is called after a token that could no longer be renewed was
+	// replaced by a new one. It must not block.
+	OnReplaced func()
 }
 
 // newTokenManager creates a new, unstarted tokenManager. tokenManager will
@@ -73,6 +79,8 @@ func newTokenManager(opts tokenManagerOptions) (*tokenManager, error) {
 		retryBackoff:  defaultRetryBackoff,
 		getter:        opts.Getter,
 		onStateChange: make(chan struct{}, 1),
+		replaceLeased: make(chan struct{}, 1),
+		onReplaced:    opts.OnReplaced,
 
 		readCounter:    opts.ReadCounter,
 		refreshCounter: opts.RefreshCounter,
@@ -128,15 +136,34 @@ func (tm *tokenManager) updateToken(ctx context.Context) (err error) {
 }
 
 // updateTokenWithRetry calls updateToken until it succeeds or ctx is canceled.
-// Errors are reported through health and debug info by updateToken.
-func (tm *tokenManager) updateTokenWithRetry(ctx context.Context) {
+// Errors are reported through health and debug info by updateToken. It returns
+// whether the token was updated.
+func (tm *tokenManager) updateTokenWithRetry(ctx context.Context) bool {
 	bo := backoff.New(ctx, tm.retryBackoff)
 	for bo.Ongoing() {
 		if err := tm.updateToken(ctx); err == nil {
-			return
+			return true
 		}
 		bo.Wait()
 	}
+	return false
+}
+
+// ReplaceLeased asks a running tokenManager to retrieve a new token if the
+// current one has a lease. Vault revokes a lease together with the auth token
+// that created it, so a leased secret must not outlive that auth token.
+func (tm *tokenManager) ReplaceLeased() {
+	select {
+	case tm.replaceLeased <- struct{}{}:
+	default:
+	}
+}
+
+func (tm *tokenManager) hasLease() bool {
+	tm.mut.RLock()
+	defer tm.mut.RUnlock()
+
+	return tm.token != nil && tm.token.LeaseID != ""
 }
 
 // Run runs the tokenManager, blocking until the provided context is canceled.
@@ -157,6 +184,23 @@ func (tm *tokenManager) Run(ctx context.Context) {
 			tm.log.Info("refreshing token")
 			// Error is handled via setting health and debug info.
 			_ = tm.updateToken(ctx)
+
+		case <-tm.replaceLeased:
+			if !tm.hasLease() {
+				continue
+			}
+			tm.log.Info("replacing leased token because the auth token which created it was replaced")
+
+			if cancelLifecycleWatcher != nil {
+				cancelLifecycleWatcher()
+			}
+
+			ctx, cancel := context.WithCancel(ctx)
+			cancelLifecycleWatcher = cancel
+
+			// A successful update writes to onStateChange, which starts the
+			// lifecycle watcher of the new token.
+			go tm.updateTokenWithRetry(ctx)
 
 		case <-tm.onStateChange:
 			if cancelLifecycleWatcher != nil {
@@ -222,7 +266,9 @@ func (tm *tokenManager) updateLifecycleWatcher(ctx context.Context) {
 				// The watcher is finished and a new one only starts after a
 				// successful update, so a failed update has to be retried here
 				// or the token is never retrieved again.
-				tm.updateTokenWithRetry(ctx)
+				if tm.updateTokenWithRetry(ctx) && tm.onReplaced != nil {
+					tm.onReplaced()
+				}
 				return
 
 			case output := <-lw.RenewCh():

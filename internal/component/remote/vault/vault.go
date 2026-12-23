@@ -27,10 +27,20 @@ func init() {
 	})
 }
 
+// Supported values for the engine argument.
+const (
+	engineKVv2    = "kv_v2"
+	engineLogical = "logical"
+)
+
 // Arguments configures remote.vault.
 type Arguments struct {
 	Server    string `alloy:"server,attr"`
 	Namespace string `alloy:"namespace,attr,optional"`
+
+	// Engine selects how Path is read: as a KV v2 secret, or as a plain read of
+	// any other secrets engine.
+	Engine string `alloy:"engine,attr,optional"`
 
 	Path string `alloy:"path,attr"`
 	Key  string `alloy:"key,attr,optional"`
@@ -49,6 +59,7 @@ type Arguments struct {
 
 // DefaultArguments holds default settings for Arguments.
 var DefaultArguments = Arguments{
+	Engine: engineKVv2,
 	ClientOptions: ClientOptions{
 		MinRetryWait: 1000 * time.Millisecond,
 		MaxRetryWait: 1500 * time.Millisecond,
@@ -90,6 +101,17 @@ func (a *Arguments) Validate() error {
 		return fmt.Errorf("exactly one auth.* block must be specified; found %d", len(a.Auth))
 	}
 
+	switch a.Engine {
+	case engineKVv2:
+		// no-op
+	case engineLogical:
+		if a.Key != "" {
+			return fmt.Errorf("key can't be used when engine is %q; set path to the full path of the secret", engineLogical)
+		}
+	default:
+		return fmt.Errorf("unrecognized engine %q, expected one of %s,%s", a.Engine, engineKVv2, engineLogical)
+	}
+
 	if a.ClientOptions.Timeout == 0 {
 		return fmt.Errorf("client_options.timeout must be greater than 0")
 	}
@@ -105,7 +127,9 @@ func (a *Arguments) authMethod() authMethod {
 }
 
 func (a *Arguments) secretStore(cli *vault.Client) secretStore {
-	// TODO(rfratto): support different stores (like a logical store).
+	if a.Engine == engineLogical {
+		return &logicalStore{c: cli}
+	}
 	return &kvStore{c: cli}
 }
 
@@ -214,6 +238,8 @@ func (c *Component) Update(args component.Arguments) error {
 
 			ReadCounter:    c.metrics.authTotal,
 			RefreshCounter: c.metrics.authLeaseRenewalTotal,
+
+			OnReplaced: func() { c.secretManager.ReplaceLeased() },
 		})
 		if err != nil {
 			return err

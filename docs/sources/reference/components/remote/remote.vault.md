@@ -14,12 +14,17 @@ title: remote.vault
 # `remote.vault`
 
 `remote.vault` connects to a [HashiCorp Vault][Vault] server to retrieve secrets.
-It can retrieve a secret using the [KV v2][] secrets engine.
+It can retrieve a secret from the [KV v2][] secrets engine, or from any other secrets engine that returns a secret when you read a path.
+This includes engines that issue [dynamic secrets][], such as database credentials.
+
+`remote.vault` also works with [OpenBao][].
 
 You can specify multiple `remote.vault` components by giving them different labels.
 
 [Vault]: https://www.vaultproject.io/
 [KV v2]: https://www.vaultproject.io/docs/secrets/kv/kv-v2
+[dynamic secrets]: https://developer.hashicorp.com/vault/docs/concepts/lease
+[OpenBao]: https://openbao.org/
 
 ## Usage
 
@@ -44,15 +49,27 @@ You can use the following arguments with `remote.vault`:
 | ------------------ | ---------- | --------------------------------------------- | ------- | -------- |
 | `path`             | `string`   | The path to retrieve a secret from.           |         | yes      |
 | `server`           | `string`   | The Vault server to connect to.               |         | yes      |
+| `engine`           | `string`   | How to read `path`: `"kv_v2"` or `"logical"`. | `"kv_v2"` | no       |
 | `namespace`        | `string`   | The Vault Enterprise namespace to connect to. |         | no       |
 | `key`              | `string`   | The key to retrieve a secret from.            |         | no       |
 | `reread_frequency` | `duration` | Rate to re-read keys.                         | `"0s"`  | no       |
 
+When `engine` is `"kv_v2"`, `remote.vault` reads the secret `key` from the KV v2 secrets engine mounted at `path`.
+
+When `engine` is `"logical"`, `remote.vault` reads `path` exactly as given, like `vault read PATH`.
+Set `path` to the full path, for example `"database/creds/my-role"`.
+You can't set `key`.
+
 Tokens with a lease are automatically renewed roughly two-thirds through their lease duration.
 If the leased token isn't renewable, or renewing the lease fails, the token is re-read.
 
+Vault revokes a leased secret together with the authentication token that requested it.
+When `remote.vault` has to authenticate again because the authentication token can't be renewed any longer, it also re-reads a leased secret.
+
 The retrieved secret is automatically reread at a frequency specified by the `reread_frequency` argument, regardless of whether it has a lease.
 The default value of `reread_frequency`, `"0s"`, disables this behavior.
+Leave it disabled for dynamic secrets.
+Every read issues a new credential, and the earlier ones stay valid until their leases end.
 
 ## Blocks
 
@@ -327,5 +344,26 @@ prometheus.remote_write "prod" {
       password = remote.vault.remote_write.data.password
     }
   }
+}
+```
+
+The following example uses a dynamic database credential.
+`remote.vault` renews the lease of the credential, and requests a new credential when the lease can't be renewed any longer:
+
+```alloy
+remote.vault "postgres" {
+  server = "https://prod-vault.corporate.internal"
+  engine = "logical"
+  path   = "database/creds/monitoring"
+
+  auth.kubernetes {
+    role = "alloy"
+  }
+}
+
+prometheus.exporter.postgres "default" {
+  data_source_names = [
+    "postgresql://" + convert.nonsensitive(remote.vault.postgres.data.username) + ":" + convert.nonsensitive(remote.vault.postgres.data.password) + "@postgres:5432/postgres",
+  ]
 }
 ```

@@ -14,8 +14,23 @@ type secretStore interface {
 	Read(ctx context.Context, args *Arguments) (*vault.Secret, error)
 }
 
-// TODO(rfratto): support logical stores.
+// logicalStore reads a path exactly as given. It supports any secrets engine
+// that returns a secret from a read, including engines that issue dynamic
+// credentials under a lease.
+type logicalStore struct{ c *vault.Client }
 
+func (ls *logicalStore) Read(ctx context.Context, args *Arguments) (*vault.Secret, error) {
+	secret, err := ls.c.Logical().ReadWithContext(ctx, args.Path)
+	if err != nil {
+		return nil, err
+	}
+	if secret == nil {
+		return nil, fmt.Errorf("no secret found at %q", args.Path)
+	}
+	return secret, nil
+}
+
+// kvStore reads secrets from the KV v2 secrets engine.
 type kvStore struct{ c *vault.Client }
 
 func (ks *kvStore) Read(ctx context.Context, args *Arguments) (*vault.Secret, error) {
