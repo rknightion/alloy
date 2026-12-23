@@ -239,7 +239,7 @@ func (c *Component) Update(args component.Arguments) error {
 			ReadCounter:    c.metrics.authTotal,
 			RefreshCounter: c.metrics.authLeaseRenewalTotal,
 
-			OnReplaced: func() { c.secretManager.ReplaceLeased() },
+			OnReplaced: func() { c.secretManager.AuthReplaced() },
 		})
 		if err != nil {
 			return err

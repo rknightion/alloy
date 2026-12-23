@@ -24,7 +24,8 @@ func (ls *logicalStore) Read(ctx context.Context, args *Arguments) (*vault.Secre
 	if err != nil {
 		return nil, err
 	}
-	if secret == nil {
+	// Vault can answer a path without a secret with only warnings.
+	if secret == nil || len(secret.Data) == 0 {
 		return nil, fmt.Errorf("no secret found at %q", args.Path)
 	}
 	return secret, nil
