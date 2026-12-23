@@ -63,6 +63,7 @@ If the leased token isn't renewable, or renewing the lease fails, the token is r
 
 Vault revokes a leased secret when the authentication token that requested it expires or is revoked.
 After `remote.vault` authenticates again because it can't renew the authentication token, it also re-reads a leased secret.
+With `auth.token`, `remote.vault` doesn't renew or replace the authentication token, so the token must stay valid for as long as you need the leased secret.
 
 The retrieved secret is automatically reread at a frequency specified by the `reread_frequency` argument, regardless of whether it has a lease.
 The default value of `reread_frequency`, `"0s"`, disables this behavior.

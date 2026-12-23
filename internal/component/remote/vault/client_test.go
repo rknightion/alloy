@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,8 +27,10 @@ type fakeVault struct {
 	login func(n int64) (int, vaultReply)
 	read  func(n int64, auth string) (int, vaultReply)
 
-	logins, reads, exports atomic.Int64
-	latest                 atomic.Value
+	logins, reads atomic.Int64
+
+	mut     sync.Mutex
+	exports []map[string]alloytypes.Secret // Every export of the component.
 }
 
 type vaultReply map[string]any
@@ -47,13 +50,21 @@ func leaseReply(n int64, auth string, leaseSeconds int) (int, vaultReply) {
 	}
 }
 
-func (v *fakeVault) data() map[string]alloytypes.Secret {
-	return v.latest.Load().(Exports).Data
+// exported returns a summary of every export, such as user-1/login-1.
+func (v *fakeVault) exported() []string {
+	v.mut.Lock()
+	defer v.mut.Unlock()
+
+	var res []string
+	for _, data := range v.exports {
+		res = append(res, fmt.Sprintf("%s/%s", string(data["username"]), string(data["login"])))
+	}
+	return res
 }
 
 // start creates remote.vault with read_mode set to logical and runs it in the
-// background. It returns the error of creating the component.
-func (v *fakeVault) start(t *testing.T) error {
+// background.
+func (v *fakeVault) start(t *testing.T) (*Component, error) {
 	t.Helper()
 
 	reply := func(w http.ResponseWriter, status int, body vaultReply) {
@@ -89,15 +100,16 @@ func (v *fakeVault) start(t *testing.T) error {
 		Logger:     util.TestLogger(t),
 		Registerer: prometheus.NewRegistry(),
 		OnStateChange: func(e component.Exports) {
-			v.latest.Store(e)
-			v.exports.Inc()
+			v.mut.Lock()
+			defer v.mut.Unlock()
+			v.exports = append(v.exports, e.(Exports).Data)
 		},
 	}, args)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	componenttest.RunInBackground(t, c.Run)
-	return nil
+	return c, nil
 }
 
 func Test_logicalStore_ReadsPath(t *testing.T) {
@@ -105,8 +117,9 @@ func Test_logicalStore_ReadsPath(t *testing.T) {
 		login: func(n int64) (int, vaultReply) { return loginReply(n, 3600) },
 		read:  func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth, 3600) },
 	}
-	require.NoError(t, v.start(t))
-	require.Equal(t, map[string]alloytypes.Secret{"username": "user-1", "login": "login-1"}, v.data())
+	_, err := v.start(t)
+	require.NoError(t, err)
+	require.Equal(t, []string{"user-1/login-1"}, v.exported())
 }
 
 func Test_logicalStore_NoSecret(t *testing.T) {
@@ -119,7 +132,8 @@ func Test_logicalStore_NoSecret(t *testing.T) {
 				login: func(n int64) (int, vaultReply) { return loginReply(n, 3600) },
 				read:  func(int64, string) (int, vaultReply) { return http.StatusNotFound, body },
 			}
-			require.ErrorContains(t, v.start(t), "no secret found")
+			_, err := v.start(t)
+			require.ErrorContains(t, err, "no secret found")
 		})
 	}
 }
@@ -133,8 +147,9 @@ func Test_logicalStore_AdvisoryTTL(t *testing.T) {
 			return http.StatusOK, vaultReply{"lease_duration": 3600, "data": vaultReply{"key": "value"}}
 		},
 	}
-	require.NoError(t, v.start(t))
-	require.Never(t, func() bool { return v.exports.Load() > 1 }, 500*time.Millisecond, 20*time.Millisecond,
+	_, err := v.start(t)
+	require.NoError(t, err)
+	require.Never(t, func() bool { return v.reads.Load() > 1 }, 500*time.Millisecond, 20*time.Millisecond,
 		"secret without a lease was read again")
 }
 

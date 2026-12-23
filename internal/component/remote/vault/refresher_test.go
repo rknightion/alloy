@@ -3,8 +3,10 @@ package vault
 import (
 	"context"
 	"errors"
-	"maps"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,7 +17,9 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/grafana/alloy/internal/component"
+	"github.com/grafana/alloy/internal/runtime/componenttest"
 	"github.com/grafana/alloy/internal/util"
+	"github.com/grafana/alloy/syntax"
 	"github.com/grafana/alloy/syntax/alloytypes"
 )
 
@@ -40,7 +44,7 @@ func Test_tokenManager_RetriesAfterExpiredLeaseCannotBeReplaced(t *testing.T) {
 
 	tm, err := newTokenManager(tokenManagerOptions{
 		Log:            util.TestLogger(t),
-		Client:         cli,
+		Client:         &sharedClient{Client: cli},
 		Getter:         getter,
 		ReadCounter:    prometheus.NewCounter(prometheus.CounterOpts{Name: "reads"}),
 		RefreshCounter: prometheus.NewCounter(prometheus.CounterOpts{Name: "refreshes"}),
@@ -58,6 +62,29 @@ func Test_tokenManager_RetriesAfterExpiredLeaseCannotBeReplaced(t *testing.T) {
 	}, 10*time.Second, 20*time.Millisecond, "token was not retrieved again after Vault came back")
 }
 
+// Test_tokenManager_CanceledUpdateKeepsHealth checks that an update which was
+// canceled because a newer one succeeded doesn't report the token as unhealthy.
+func Test_tokenManager_CanceledUpdateKeepsHealth(t *testing.T) {
+	cli, err := vault.NewClient(vault.DefaultConfig())
+	require.NoError(t, err)
+
+	tm, err := newTokenManager(tokenManagerOptions{
+		Log:    util.TestLogger(t),
+		Client: &sharedClient{Client: cli},
+		Getter: func(ctx context.Context, _ *vault.Client) (*vault.Secret, error) {
+			return &vault.Secret{}, ctx.Err()
+		},
+		ReadCounter:    prometheus.NewCounter(prometheus.CounterOpts{Name: "reads"}),
+		RefreshCounter: prometheus.NewCounter(prometheus.CounterOpts{Name: "refreshes"}),
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, tm.updateToken(ctx), context.Canceled)
+	require.Equal(t, component.HealthTypeHealthy, tm.CurrentHealth().Health)
+}
+
 // Test_tokenManager_ReplacesSecretOfEarlierLogin checks that a leased secret is
 // retrieved again after a new login. Vault revokes a lease together with the
 // auth token which created it, however long the lease is.
@@ -70,45 +97,167 @@ func Test_tokenManager_ReplacesSecretOfEarlierLogin(t *testing.T) {
 		return loginReply(n, 3600)
 	}
 
-	t.Run("idle", func(t *testing.T) {
+	t.Run("leased", func(t *testing.T) {
 		v := &fakeVault{
 			login: login,
 			read:  func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth, 3600) },
 		}
-		require.NoError(t, v.start(t))
-		requireSecret(t, v, "user-2", "login-2")
+		c, err := v.start(t)
+		require.NoError(t, err)
+		requireExports(t, c, v, "user-1/login-1", "user-2/login-2")
 	})
 
-	// The lease of the first secret ends, and the read which replaces it is
-	// still using the first login when the second login succeeds.
-	t.Run("during a read", func(t *testing.T) {
-		v := &fakeVault{login: login}
-		v.read = func(n int64, auth string) (int, vaultReply) {
+	t.Run("not leased", func(t *testing.T) {
+		v := &fakeVault{
+			login: login,
+			read: func(n int64, auth string) (int, vaultReply) {
+				status, body := leaseReply(n, auth, 0)
+				delete(body, "lease_id")
+				return status, body
+			},
+		}
+		c, err := v.start(t)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool { return v.logins.Load() == 2 }, 10*time.Second, 20*time.Millisecond)
+		requireExports(t, c, v, "user-1/login-1")
+	})
+}
+
+// Test_tokenManager_LoginWaitsForRead checks a login which is due while a secret
+// is read. The secret must be replaced after the login, even if that fails at
+// first.
+func Test_tokenManager_LoginWaitsForRead(t *testing.T) {
+	reading, finishRead := make(chan struct{}), make(chan struct{})
+	v := &fakeVault{
+		login: func(n int64) (int, vaultReply) { return loginReply(n, 3600) },
+		read: func(n int64, auth string) (int, vaultReply) {
 			switch n {
-			case 1:
-				return leaseReply(n, auth, 1)
 			case 2:
-				for deadline := time.Now().Add(10 * time.Second); v.logins.Load() < 2 && time.Now().Before(deadline); {
-					time.Sleep(time.Millisecond)
-				}
-				time.Sleep(100 * time.Millisecond)
+				close(reading)
+				<-finishRead
 			case 3:
 				return http.StatusForbidden, vaultReply{"errors": []string{"try again"}}
 			}
 			return leaseReply(n, auth, 3600)
-		}
-		require.NoError(t, v.start(t))
-		requireSecret(t, v, "user-4", "login-2")
-	})
+		},
+	}
+	c, err := v.start(t)
+	require.NoError(t, err)
+
+	// Do what the lifecycle watchers do when both leases end.
+	done := make(chan struct{}, 2)
+	go func() {
+		c.secretManager.updateTokenWithRetry(t.Context())
+		done <- struct{}{}
+	}()
+	<-reading
+	go func() {
+		c.authManager.updateTokenWithRetry(t.Context())
+		c.authManager.onReplaced()
+		done <- struct{}{}
+	}()
+
+	require.Never(t, func() bool { return v.logins.Load() > 1 }, 100*time.Millisecond, 10*time.Millisecond,
+		"logged in while a secret was read")
+	close(finishRead)
+	<-done
+	<-done
+
+	requireExports(t, c, v, "user-1/login-1", "user-2/login-1", "user-4/login-2")
 }
 
-// requireSecret waits for a secret and checks that it isn't replaced again.
-func requireSecret(t *testing.T, v *fakeVault, username, login alloytypes.Secret) {
+// requireExports waits until the component is healthy and made the wanted
+// exports, and checks that it doesn't make others.
+func requireExports(t *testing.T, c *Component, v *fakeVault, want ...string) {
 	t.Helper()
 
-	want := map[string]alloytypes.Secret{"username": username, "login": login}
-	require.Eventually(t, func() bool { return maps.Equal(want, v.data()) }, 10*time.Second, 20*time.Millisecond,
-		"expected secret was not exported")
-	require.Never(t, func() bool { return !maps.Equal(want, v.data()) }, 500*time.Millisecond, 20*time.Millisecond,
-		"secret was replaced again")
+	require.Eventually(t, func() bool {
+		return len(v.exported()) >= len(want) && c.CurrentHealth().Health == component.HealthTypeHealthy
+	}, 10*time.Second, 20*time.Millisecond, "secret was not exported by a healthy component")
+	require.Never(t, func() bool { return len(v.exported()) > len(want) }, 300*time.Millisecond, 20*time.Millisecond,
+		"secret was read more often than needed")
+	require.Equal(t, want, v.exported())
+}
+
+// Test_Update_ServerChange checks that a reread which happens while remote.vault
+// logs in to a new server doesn't request the new path from the old server.
+func Test_Update_ServerChange(t *testing.T) {
+	var (
+		loggingIn    atomic.Bool
+		rereads      = make(chan struct{}, 1)
+		oldServerGot atomic.String
+	)
+	oldServer := newKVServer(t, "old", func(r *http.Request) {
+		if !loggingIn.Load() {
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/new") {
+			oldServerGot.Store(r.URL.Path)
+		}
+		select {
+		case rereads <- struct{}{}:
+		default:
+		}
+	}, func() {})
+	newServer := newKVServer(t, "new", func(*http.Request) {}, func() {
+		// Hold the login until the old server was read twice. The first read may
+		// have started before the update.
+		loggingIn.Store(true)
+		for range 2 {
+			select {
+			case <-rereads:
+			case <-time.After(10 * time.Second):
+				t.Error("old server was not read during the login")
+			}
+		}
+	})
+
+	args := func(server, key string) Arguments {
+		var args Arguments
+		require.NoError(t, syntax.Unmarshal(fmt.Appendf(nil, `
+			server           = "%s"
+			path             = "secret"
+			key              = "%s"
+			reread_frequency = "5ms"
+
+			auth.custom {
+				path = "auth/fake/login"
+				data = {}
+			}
+		`, server, key), &args))
+		return args
+	}
+
+	var latest atomic.Value
+	c, err := New(component.Options{
+		ID:            "remote.vault.test",
+		Logger:        util.TestLogger(t),
+		Registerer:    prometheus.NewRegistry(),
+		OnStateChange: func(e component.Exports) { latest.Store(e) },
+	}, args(oldServer.URL, "old"))
+	require.NoError(t, err)
+	componenttest.RunInBackground(t, c.Run)
+
+	require.NoError(t, c.Update(args(newServer.URL, "new")))
+	require.Empty(t, oldServerGot.Load(), "new path was read from the old server")
+	require.Equal(t, Exports{Data: map[string]alloytypes.Secret{"value": "new"}}, latest.Load())
+}
+
+// newKVServer returns a fake Vault server on which every KV v2 secret has the
+// given value. onRead and onLogin are called before it replies.
+func newKVServer(t *testing.T, value string, onRead func(*http.Request), onLogin func()) *httptest.Server {
+	t.Helper()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("PUT /v1/auth/fake/login", func(w http.ResponseWriter, _ *http.Request) {
+		onLogin()
+		fmt.Fprint(w, `{"auth": {"client_token": "t", "lease_duration": 3600}}`)
+	})
+	mux.HandleFunc("GET /v1/secret/data/", func(w http.ResponseWriter, r *http.Request) {
+		onRead(r)
+		fmt.Fprintf(w, `{"data": {"data": {"value": %q}, "metadata": {"version": 1}}}`, value)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
 }
