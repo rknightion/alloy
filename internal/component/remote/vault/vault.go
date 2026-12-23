@@ -27,10 +27,10 @@ func init() {
 	})
 }
 
-// Supported values for the engine argument.
+// Supported values for the read_mode argument.
 const (
-	engineKVv2    = "kv_v2"
-	engineLogical = "logical"
+	readModeKVv2    = "kv_v2"
+	readModeLogical = "logical"
 )
 
 // Arguments configures remote.vault.
@@ -38,9 +38,9 @@ type Arguments struct {
 	Server    string `alloy:"server,attr"`
 	Namespace string `alloy:"namespace,attr,optional"`
 
-	// Engine selects how Path is read: as a KV v2 secret, or as a plain read of
-	// any other secrets engine.
-	Engine string `alloy:"engine,attr,optional"`
+	// ReadMode selects how Path is read: as a KV v2 secret, or as a plain read
+	// which works with other secrets engines.
+	ReadMode string `alloy:"read_mode,attr,optional"`
 
 	Path string `alloy:"path,attr"`
 	Key  string `alloy:"key,attr,optional"`
@@ -59,7 +59,7 @@ type Arguments struct {
 
 // DefaultArguments holds default settings for Arguments.
 var DefaultArguments = Arguments{
-	Engine: engineKVv2,
+	ReadMode: readModeKVv2,
 	ClientOptions: ClientOptions{
 		MinRetryWait: 1000 * time.Millisecond,
 		MaxRetryWait: 1500 * time.Millisecond,
@@ -101,15 +101,15 @@ func (a *Arguments) Validate() error {
 		return fmt.Errorf("exactly one auth.* block must be specified; found %d", len(a.Auth))
 	}
 
-	switch a.Engine {
-	case engineKVv2:
+	switch a.ReadMode {
+	case readModeKVv2:
 		// no-op
-	case engineLogical:
+	case readModeLogical:
 		if a.Key != "" {
-			return fmt.Errorf("key can't be used when engine is %q; set path to the full path of the secret", engineLogical)
+			return fmt.Errorf("key can't be used when read_mode is %q; set path to the full path of the secret", readModeLogical)
 		}
 	default:
-		return fmt.Errorf("unrecognized engine %q, expected one of %s,%s", a.Engine, engineKVv2, engineLogical)
+		return fmt.Errorf("unrecognized read_mode %q, expected one of %s,%s", a.ReadMode, readModeKVv2, readModeLogical)
 	}
 
 	if a.ClientOptions.Timeout == 0 {
@@ -127,7 +127,7 @@ func (a *Arguments) authMethod() authMethod {
 }
 
 func (a *Arguments) secretStore(cli *vault.Client) secretStore {
-	if a.Engine == engineLogical {
+	if a.ReadMode == readModeLogical {
 		return &logicalStore{c: cli}
 	}
 	return &kvStore{c: cli}

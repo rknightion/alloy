@@ -68,7 +68,7 @@ func (v *dynamicVault) run(t *testing.T) *componenttest.Controller {
 	var args Arguments
 	require.NoError(t, syntax.Unmarshal(fmt.Appendf(nil, `
 		server = "%s"
-		engine = "logical"
+		read_mode = "logical"
 		path   = "database/creds/app"
 
 		auth.custom {
@@ -111,14 +111,14 @@ func Test_Logical_ReplacesSecretWithAuthToken(t *testing.T) {
 	}, 10*time.Second, 50*time.Millisecond, "leased secret was not replaced after a new login")
 }
 
-func Test_Arguments_Engine(t *testing.T) {
+func Test_Arguments_ReadMode(t *testing.T) {
 	tests := []struct {
-		name, cfg, engine, err string
+		name, cfg, readMode, err string
 	}{
-		{name: "default", cfg: `key = "a"`, engine: "kv_v2"},
-		{name: "logical", cfg: `engine = "logical"`, engine: "logical"},
-		{name: "logical with key", cfg: "engine = \"logical\"\nkey = \"a\"", err: "key can't be used"},
-		{name: "unknown", cfg: `engine = "kv"`, err: "unrecognized engine"},
+		{name: "default", cfg: `key = "a"`, readMode: "kv_v2"},
+		{name: "logical", cfg: `read_mode = "logical"`, readMode: "logical"},
+		{name: "logical with key", cfg: "read_mode = \"logical\"\nkey = \"a\"", err: "key can't be used"},
+		{name: "unknown", cfg: `read_mode = "kv"`, err: "unrecognized read_mode"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -133,7 +133,7 @@ func Test_Arguments_Engine(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tt.engine, args.Engine)
+			require.Equal(t, tt.readMode, args.ReadMode)
 		})
 	}
 }

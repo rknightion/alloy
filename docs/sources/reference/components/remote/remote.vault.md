@@ -45,18 +45,18 @@ remote.vault "<LABEL>" {
 
 You can use the following arguments with `remote.vault`:
 
-| Name               | Type       | Description                                   | Default | Required |
-| ------------------ | ---------- | --------------------------------------------- | ------- | -------- |
-| `path`             | `string`   | The path to retrieve a secret from.           |         | yes      |
-| `server`           | `string`   | The Vault server to connect to.               |         | yes      |
-| `engine`           | `string`   | How to read `path`: `"kv_v2"` or `"logical"`. | `"kv_v2"` | no       |
-| `namespace`        | `string`   | The Vault Enterprise namespace to connect to. |         | no       |
-| `key`              | `string`   | The key to retrieve a secret from.            |         | no       |
-| `reread_frequency` | `duration` | Rate to re-read keys.                         | `"0s"`  | no       |
+| Name               | Type       | Description                                   | Default   | Required |
+| ------------------ | ---------- | --------------------------------------------- | --------- | -------- |
+| `path`             | `string`   | The path to retrieve a secret from.           |           | yes      |
+| `server`           | `string`   | The Vault server to connect to.               |           | yes      |
+| `namespace`        | `string`   | The Vault Enterprise namespace to connect to. |           | no       |
+| `key`              | `string`   | The key to retrieve a secret from.            |           | no       |
+| `read_mode`        | `string`   | How to read `path`, `kv_v2` or `logical`.     | `"kv_v2"` | no       |
+| `reread_frequency` | `duration` | Rate to re-read keys.                         | `"0s"`    | no       |
 
-When `engine` is `"kv_v2"`, `remote.vault` reads the secret `key` from the KV v2 secrets engine mounted at `path`.
+When `read_mode` is `"kv_v2"`, `remote.vault` reads the secret `key` from the KV v2 secrets engine mounted at `path`.
 
-When `engine` is `"logical"`, `remote.vault` reads `path` exactly as given, like `vault read PATH`.
+When `read_mode` is `"logical"`, `remote.vault` reads `path` exactly as given, like `vault read PATH`.
 Set `path` to the full path, for example `"database/creds/my-role"`.
 You can't set `key`.
 
@@ -352,9 +352,9 @@ The following example uses a dynamic database credential.
 
 ```alloy
 remote.vault "postgres" {
-  server = "https://prod-vault.corporate.internal"
-  engine = "logical"
-  path   = "database/creds/monitoring"
+  server    = "https://prod-vault.corporate.internal"
+  read_mode = "logical"
+  path      = "database/creds/monitoring"
 
   auth.kubernetes {
     role = "alloy"
