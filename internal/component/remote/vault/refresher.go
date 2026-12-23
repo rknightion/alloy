@@ -37,7 +37,7 @@ type tokenManager struct {
 	retryBackoff  backoff.Config
 	onToken       func(*vault.Secret) // Optional. Called with every new token.
 	onStateChange chan struct{}       // Written to when cli or token changes.
-	authReplaced  chan struct{}       // Written to when the auth token of cli was replaced.
+	authReplaced  chan struct{}       // Written to when the auth token of loginCli was replaced.
 	onReplaced    func()              // Optional. Called when an expiring token was replaced.
 
 	readCounter    prometheus.Counter

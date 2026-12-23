@@ -257,21 +257,21 @@ func Test_tokenManager_ReadDuringLogin(t *testing.T) {
 // a changed configuration is applied isn't replaced twice.
 func Test_tokenManager_ReplacedDuringReload(t *testing.T) {
 	var calls atomic.Int32
-	getter := func(context.Context, *vault.Client) (*vault.Secret, error) {
+	tm := newTestTokenManager(t, nil, func(context.Context, *vault.Client) (*vault.Secret, error) {
 		calls.Inc()
 		return &vault.Secret{}, nil
-	}
-	tm := newTestTokenManager(t, nil, getter)
+	})
 	earlier := tm.token
 
 	reloading, finishReload := newGate(), newGate()
 	defer finishReload.open()
 	reloaded, replaced := make(chan struct{}), make(chan bool, 1)
 	go func() {
-		tm.SetSource(tm.cli, nil, func(ctx context.Context, cli *vault.Client) (*vault.Secret, error) {
+		tm.SetSource(tm.cli, nil, func(context.Context, *vault.Client) (*vault.Secret, error) {
+			calls.Inc()
 			reloading.open()
 			finishReload.wait(t)
-			return getter(ctx, cli)
+			return &vault.Secret{}, nil
 		})
 		close(reloaded)
 	}()
@@ -292,12 +292,9 @@ func Test_Component_UnixSocket(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("a Windows path isn't a valid server address")
 	}
-	dir, err := os.MkdirTemp("", "vault") // t.TempDir can be too long for a socket.
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 
 	v := &fakeVault{
-		socket: filepath.Join(dir, "s"),
+		socket: filepath.Join(t.TempDir(), "s"),
 		login:  func(n int64) (int, vaultReply) { return loginReply(n, 3600) },
 		read:   func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth, 3600) },
 	}
