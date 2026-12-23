@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -43,17 +42,7 @@ func Test_tokenManager_RetriesAfterExpiredLeaseCannotBeReplaced(t *testing.T) {
 		return &vault.Secret{LeaseID: "lease", LeaseDuration: 1, Renewable: false}, nil
 	}
 
-	cli, err := vault.NewClient(vault.DefaultConfig())
-	require.NoError(t, err)
-
-	tm, err := newTokenManager(tokenManagerOptions{
-		Log:            util.TestLogger(t),
-		Client:         cli,
-		Getter:         getter,
-		ReadCounter:    prometheus.NewCounter(prometheus.CounterOpts{Name: "reads"}),
-		RefreshCounter: prometheus.NewCounter(prometheus.CounterOpts{Name: "refreshes"}),
-	})
-	require.NoError(t, err)
+	tm := newTestTokenManager(t, tokenSource{Client: newTestClient(t), Getter: getter})
 	tm.retryBackoff = backoff.Config{MinBackoff: 10 * time.Millisecond, MaxBackoff: 50 * time.Millisecond}
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -69,8 +58,11 @@ func Test_tokenManager_RetriesAfterExpiredLeaseCannotBeReplaced(t *testing.T) {
 // Test_tokenManager_CanceledUpdateKeepsHealth checks that an update which was
 // canceled because a newer one succeeded doesn't report the token as unhealthy.
 func Test_tokenManager_CanceledUpdateKeepsHealth(t *testing.T) {
-	tm := newTestTokenManager(t, nil, func(ctx context.Context, _ *vault.Client) (*vault.Secret, error) {
-		return &vault.Secret{}, ctx.Err()
+	tm := newTestTokenManager(t, tokenSource{
+		Client: newTestClient(t),
+		Getter: func(ctx context.Context, _ *vault.Client) (*vault.Secret, error) {
+			return &vault.Secret{}, ctx.Err()
+		},
 	})
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -91,30 +83,33 @@ func Test_tokenManager_ReplacesSecretOfEarlierLogin(t *testing.T) {
 		return loginReply(n, 3600)
 	}
 
-	t.Run("leased", func(t *testing.T) {
-		v := &fakeVault{
-			login: login,
-			read:  func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth, 3600) },
-		}
-		c, err := v.start(t)
-		require.NoError(t, err)
-		requireExports(t, c, v, "user-1/login-1", "user-2/login-2")
-	})
+	v := &fakeVault{
+		login: login,
+		read:  func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth) },
+	}
+	c, err := v.start(t)
+	require.NoError(t, err)
+	requireExports(t, c, v, "user-1/login-1", "user-2/login-2")
+}
 
-	t.Run("not leased", func(t *testing.T) {
-		v := &fakeVault{
-			login: login,
-			read: func(n int64, auth string) (int, vaultReply) {
-				status, body := leaseReply(n, auth, 0)
-				delete(body, "lease_id")
-				return status, body
+// Test_tokenManager_KeepsUnleasedSecret checks that a new login only replaces a
+// secret which has a lease.
+func Test_tokenManager_KeepsUnleasedSecret(t *testing.T) {
+	for leaseID, replaced := range map[string]bool{"": false, "lease": true} {
+		login := newTestClient(t)
+		tm := newTestTokenManager(t, tokenSource{
+			Client:      newTestClient(t),
+			LoginClient: login,
+			Getter: func(context.Context, *vault.Client) (*vault.Secret, error) {
+				return &vault.Secret{LeaseID: leaseID}, nil
 			},
-		}
-		c, err := v.start(t)
-		require.NoError(t, err)
-		require.Eventually(t, func() bool { return v.logins.Load() == 2 }, 10*time.Second, 20*time.Millisecond)
-		requireExports(t, c, v, "user-1/login-1")
-	})
+		})
+		login.SetToken("new login")
+
+		l := tm.updateLifecycle(t.Context(), lifecycle{}, true)
+		defer l.stop()
+		require.Equal(t, replaced, l.replacing, "lease ID %q", leaseID)
+	}
 }
 
 // Test_tokenManager_LoginDuringRead checks a login which happens while a secret
@@ -138,14 +133,14 @@ func Test_tokenManager_LoginDuringRead(t *testing.T) {
 		defer finishRead.open()
 		v := &fakeVault{
 			login: func(n int64) (int, vaultReply) { return loginReply(n, 3600) },
-			read:  func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth, 3600) },
+			read:  func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth) },
 		}
 		c, err := v.start(t)
 		require.NoError(t, err)
 
 		c.secretManager.mut.Lock()
-		getter := c.secretManager.getter
-		c.secretManager.getter = func(ctx context.Context, cli *vault.Client) (*vault.Secret, error) {
+		getter := c.secretManager.source.Getter
+		c.secretManager.source.Getter = func(ctx context.Context, cli *vault.Client) (*vault.Secret, error) {
 			reading.open()
 			finishRead.wait(t)
 			return getter(ctx, cli)
@@ -175,7 +170,7 @@ func Test_tokenManager_LoginDuringRead(t *testing.T) {
 				case 3:
 					return http.StatusForbidden, vaultReply{"errors": []string{"try again"}}
 				}
-				return leaseReply(n, auth, 3600)
+				return leaseReply(n, auth)
 			},
 		}
 		c, err := v.start(t)
@@ -195,30 +190,31 @@ func Test_tokenManager_LoginDuringRead(t *testing.T) {
 // Test_tokenManager_LoginDuringEveryRead checks that a secret which is outdated
 // after every read is reported, and is replaced once a read is fast enough.
 func Test_tokenManager_LoginDuringEveryRead(t *testing.T) {
-	loginCli, err := vault.NewClient(vault.DefaultConfig())
-	require.NoError(t, err)
-
 	var (
-		calls   atomic.Int32
-		tooSlow atomic.Bool
+		calls atomic.Int32
+		login = newTestClient(t)
 	)
-	tm := newTestTokenManager(t, loginCli, func(context.Context, *vault.Client) (*vault.Secret, error) {
-		n := calls.Inc()
-		if tooSlow.Load() {
-			loginCli.SetToken(fmt.Sprintf("login-%d", n))
-		}
-		return &vault.Secret{LeaseID: fmt.Sprintf("lease-%d", n)}, nil
+	tm := newTestTokenManager(t, tokenSource{
+		Client:      newTestClient(t),
+		LoginClient: login,
+		Getter: func(context.Context, *vault.Client) (*vault.Secret, error) {
+			n := calls.Inc()
+			if n == 2 || n == 3 {
+				login.SetToken(fmt.Sprintf("login-%d", n))
+			}
+			return &vault.Secret{LeaseID: fmt.Sprintf("lease-%d", n)}, nil
+		},
 	})
 	earlier := tm.token
 
-	tooSlow.Store(true)
 	require.ErrorContains(t, tm.updateToken(t.Context()), "auth token was replaced")
 	require.EqualValues(t, 3, calls.Load())
 	require.Same(t, earlier, tm.token)
 	require.Equal(t, component.HealthTypeUnhealthy, tm.CurrentHealth().Health)
 
-	tooSlow.Store(false)
-	require.True(t, tm.replaceToken(t.Context(), earlier))
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+	require.True(t, tm.replaceToken(ctx, earlier))
 	require.Equal(t, "lease-4", tm.token.LeaseID)
 	require.Equal(t, component.HealthTypeHealthy, tm.CurrentHealth().Health)
 }
@@ -236,7 +232,7 @@ func Test_tokenManager_ReadDuringLogin(t *testing.T) {
 			}
 			return loginReply(n, 3600)
 		},
-		read: func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth, 3600) },
+		read: func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth) },
 	}
 	c, err := v.start(t)
 	require.NoError(t, err)
@@ -257,22 +253,24 @@ func Test_tokenManager_ReadDuringLogin(t *testing.T) {
 // a changed configuration is applied isn't replaced twice.
 func Test_tokenManager_ReplacedDuringReload(t *testing.T) {
 	var calls atomic.Int32
-	tm := newTestTokenManager(t, nil, func(context.Context, *vault.Client) (*vault.Secret, error) {
-		calls.Inc()
-		return &vault.Secret{}, nil
-	})
-	earlier := tm.token
-
 	reloading, finishReload := newGate(), newGate()
 	defer finishReload.open()
+	source := tokenSource{
+		Client: newTestClient(t),
+		Getter: func(context.Context, *vault.Client) (*vault.Secret, error) {
+			if calls.Inc() == 2 {
+				reloading.open()
+				finishReload.wait(t)
+			}
+			return &vault.Secret{}, nil
+		},
+	}
+	tm := newTestTokenManager(t, source)
+	earlier := tm.token
+
 	reloaded, replaced := make(chan struct{}), make(chan bool, 1)
 	go func() {
-		tm.SetSource(tm.cli, nil, func(context.Context, *vault.Client) (*vault.Secret, error) {
-			calls.Inc()
-			reloading.open()
-			finishReload.wait(t)
-			return &vault.Secret{}, nil
-		})
+		tm.SetSource(source)
 		close(reloaded)
 	}()
 	reloading.wait(t)
@@ -285,18 +283,102 @@ func Test_tokenManager_ReplacedDuringReload(t *testing.T) {
 	require.EqualValues(t, 2, calls.Load())
 }
 
+// Test_tokenManager_IgnoresTickFromBeforeReload checks that a tick which was
+// already received when the configuration changed doesn't cause another read.
+func Test_tokenManager_IgnoresTickFromBeforeReload(t *testing.T) {
+	for _, interval := range []time.Duration{0, time.Hour} {
+		var calls atomic.Int32
+		source := tokenSource{
+			Client: newTestClient(t),
+			Getter: func(context.Context, *vault.Client) (*vault.Secret, error) {
+				if calls.Inc() == 2 {
+					return nil, errors.New("vault unavailable")
+				}
+				return &vault.Secret{}, nil
+			},
+			RefreshInterval: time.Hour,
+		}
+		tm := newTestTokenManager(t, source)
+
+		tick := time.Now()
+		source.RefreshInterval = interval
+		tm.SetSource(source)
+		tm.refresh(t.Context(), tick)
+		require.EqualValues(t, 2, calls.Load(), "interval %s", interval)
+
+		tm.refresh(t.Context(), time.Now())
+		require.EqualValues(t, 3, calls.Load(), "interval %s", interval)
+	}
+}
+
+// Test_tokenManager_RenewsAtIssuingServer checks that a lease isn't renewed at a
+// new server if nothing could be read from that yet.
+func Test_tokenManager_RenewsAtIssuingServer(t *testing.T) {
+	renewed := make(chan string, 10)
+	client := func(name string) *vault.Client {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			select {
+			case renewed <- name:
+			default:
+			}
+			fmt.Fprint(w, `{"lease_id": "lease", "lease_duration": 3600, "renewable": true}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		cli := newTestClient(t)
+		require.NoError(t, cli.SetAddress(srv.URL))
+		return cli
+	}
+
+	tm := newTestTokenManager(t, tokenSource{
+		Client: client("old"),
+		Getter: func(context.Context, *vault.Client) (*vault.Secret, error) {
+			return &vault.Secret{LeaseID: "lease", LeaseDuration: 3600, Renewable: true}, nil
+		},
+	})
+	tm.SetSource(tokenSource{
+		Client: client("new"),
+		Getter: func(context.Context, *vault.Client) (*vault.Secret, error) {
+			return nil, errors.New("vault unavailable")
+		},
+	})
+
+	// The watcher renews the lease as soon as it starts.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go tm.Run(ctx)
+	require.Equal(t, "old", receive(t, renewed))
+}
+
+// Test_Component_SharesRateLimit checks that logins and reads don't get a rate
+// limit each.
+func Test_Component_SharesRateLimit(t *testing.T) {
+	v := &fakeVault{
+		login: func(n int64) (int, vaultReply) { return loginReply(n, 3600) },
+		read:  func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth) },
+		env:   map[string]string{vault.EnvRateLimit: "100:100"},
+	}
+	c, err := v.start(t)
+	require.NoError(t, err)
+
+	limiter := c.authManager.source.Client.Limiter()
+	require.NotNil(t, limiter)
+	require.Same(t, limiter, c.secretManager.source.Client.Limiter())
+}
+
 // Test_Component_UnixSocket checks that a login and a read at the same time don't
 // share a transport. The Vault client changes the transport when it's created for
 // a Unix socket, which the race detector reports if another client is using it.
 func Test_Component_UnixSocket(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("a Windows path isn't a valid server address")
+		t.Skip("Unix sockets may not be available")
 	}
+	t.Chdir(t.TempDir()) // An absolute path can be too long for a socket.
 
 	v := &fakeVault{
-		socket: filepath.Join(t.TempDir(), "s"),
+		socket: "vault.sock",
 		login:  func(n int64) (int, vaultReply) { return loginReply(n, 3600) },
-		read:   func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth, 3600) },
+		read:   func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth) },
 	}
 	c, err := v.start(t)
 	require.NoError(t, err)
@@ -313,8 +395,11 @@ func Test_Component_UnixSocket(t *testing.T) {
 // token doesn't replace the debug info of the current one.
 func Test_tokenManager_RenewedDebugInfo(t *testing.T) {
 	var calls atomic.Int32
-	tm := newTestTokenManager(t, nil, func(context.Context, *vault.Client) (*vault.Secret, error) {
-		return &vault.Secret{RequestID: fmt.Sprintf("request-%d", calls.Inc())}, nil
+	tm := newTestTokenManager(t, tokenSource{
+		Client: newTestClient(t),
+		Getter: func(context.Context, *vault.Client) (*vault.Secret, error) {
+			return &vault.Secret{RequestID: fmt.Sprintf("request-%d", calls.Inc())}, nil
+		},
 	})
 	earlier := tm.token
 	require.NoError(t, tm.updateToken(t.Context()))
@@ -322,17 +407,23 @@ func Test_tokenManager_RenewedDebugInfo(t *testing.T) {
 	require.Equal(t, "request-2", tm.DebugInfo().LatestRequestID)
 }
 
-// newTestTokenManager returns a tokenManager which isn't running.
-func newTestTokenManager(t *testing.T, loginCli *vault.Client, getter getTokenFunc) *tokenManager {
+// newTestClient returns a client which ignores the Vault settings of the machine.
+func newTestClient(t *testing.T) *vault.Client {
 	t.Helper()
+	clearVaultEnv(t)
 
 	cli, err := vault.NewClient(vault.DefaultConfig())
 	require.NoError(t, err)
+	return cli
+}
+
+// newTestTokenManager returns a tokenManager which isn't running.
+func newTestTokenManager(t *testing.T, source tokenSource) *tokenManager {
+	t.Helper()
+
 	tm, err := newTokenManager(tokenManagerOptions{
+		tokenSource:    source,
 		Log:            util.TestLogger(t),
-		Client:         cli,
-		LoginClient:    loginCli,
-		Getter:         getter,
 		ReadCounter:    prometheus.NewCounter(prometheus.CounterOpts{Name: "reads"}),
 		RefreshCounter: prometheus.NewCounter(prometheus.CounterOpts{Name: "refreshes"}),
 	})

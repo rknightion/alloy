@@ -28,7 +28,8 @@ import (
 type fakeVault struct {
 	login  func(n int64) (int, vaultReply)
 	read   func(n int64, auth string) (int, vaultReply)
-	socket string // Optional. The path of a Unix socket to listen on.
+	socket string            // Optional. The path of a Unix socket to listen on.
+	env    map[string]string // Optional. Environment variables to set.
 
 	logins, reads atomic.Int64
 
@@ -46,10 +47,10 @@ func loginReply(n int64, leaseSeconds int) (int, vaultReply) {
 	}}
 }
 
-func leaseReply(n int64, auth string, leaseSeconds int) (int, vaultReply) {
+func leaseReply(n int64, auth string) (int, vaultReply) {
 	return http.StatusOK, vaultReply{
 		"lease_id":       fmt.Sprintf("database/creds/app/%d", n),
-		"lease_duration": leaseSeconds,
+		"lease_duration": 3600,
 		"data":           vaultReply{"username": fmt.Sprintf("user-%d", n), "login": auth},
 	}
 }
@@ -79,6 +80,9 @@ func (v *fakeVault) readLogins() []string {
 func (v *fakeVault) start(t *testing.T) (*Component, error) {
 	t.Helper()
 	clearVaultEnv(t)
+	for name, value := range v.env {
+		t.Setenv(name, value)
+	}
 
 	reply := func(w http.ResponseWriter, status int, body vaultReply) {
 		w.WriteHeader(status)
@@ -142,7 +146,7 @@ func (v *fakeVault) start(t *testing.T) (*Component, error) {
 func Test_logicalStore_ReadsPath(t *testing.T) {
 	v := &fakeVault{
 		login: func(n int64) (int, vaultReply) { return loginReply(n, 3600) },
-		read:  func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth, 3600) },
+		read:  func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth) },
 	}
 	_, err := v.start(t)
 	require.NoError(t, err)

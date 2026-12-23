@@ -7,6 +7,7 @@ import (
 
 	vault "github.com/hashicorp/vault/api"
 	"github.com/oklog/run"
+	"golang.org/x/time/rate"
 
 	"github.com/grafana/alloy/internal/component"
 	"github.com/grafana/alloy/internal/featuregate"
@@ -67,9 +68,13 @@ var DefaultArguments = Arguments{
 	},
 }
 
-// client creates a Vault client from the arguments.
-func (a *Arguments) client() (*vault.Client, error) {
+// client creates a Vault client from the arguments. If limiter isn't nil, it's
+// used instead of a new one, so that clients can share a rate limit.
+func (a *Arguments) client(limiter *rate.Limiter) (*vault.Client, error) {
 	cfg := vault.DefaultConfig()
+	if limiter != nil {
+		cfg.Limiter = limiter
+	}
 	cfg.Address = a.Server
 	cfg.MinRetryWait = a.ClientOptions.MinRetryWait
 	cfg.MaxRetryWait = a.ClientOptions.MaxRetryWait
@@ -213,13 +218,26 @@ func (c *Component) Update(args component.Arguments) error {
 	newArgs := args.(Arguments)
 
 	// Logins and reads can happen at the same time, so each has its own client.
-	loginClient, err := newArgs.client()
+	loginClient, err := newArgs.client(nil)
 	if err != nil {
 		return err
 	}
-	readClient, err := newArgs.client()
+	readClient, err := newArgs.client(loginClient.Limiter())
 	if err != nil {
 		return err
+	}
+
+	// RefreshInterval isn't set for logins because we don't support refreshing the
+	// auth token on an interval.
+	loginSource := tokenSource{
+		Client: loginClient,
+		Getter: getAuthToken(newArgs),
+	}
+	secretSource := tokenSource{
+		Client:          readClient,
+		LoginClient:     loginClient,
+		Getter:          getSecret(newArgs),
+		RefreshInterval: newArgs.RereadFrequency,
 	}
 
 	// Configure the token manager for authentication tokens and secrets.
@@ -227,12 +245,9 @@ func (c *Component) Update(args component.Arguments) error {
 	// authenticated to Vault when retrieving the secret.
 
 	if c.authManager == nil {
-		// NOTE(rfratto): we pass 0 for the refresh interval because we don't
-		// support refreshing the auth token on an interval.
 		mgr, err := newTokenManager(tokenManagerOptions{
-			Log:    c.opts.Logger.With("token_type", "auth"),
-			Client: loginClient,
-			Getter: getAuthToken(newArgs),
+			tokenSource: loginSource,
+			Log:         c.opts.Logger.With("token_type", "auth"),
 
 			ReadCounter:    c.metrics.authTotal,
 			RefreshCounter: c.metrics.authLeaseRenewalTotal,
@@ -244,28 +259,25 @@ func (c *Component) Update(args component.Arguments) error {
 		}
 		c.authManager = mgr
 	} else {
-		c.authManager.SetSource(loginClient, nil, getAuthToken(newArgs))
+		c.authManager.SetSource(loginSource)
 	}
 
 	if c.secretManager == nil {
 		mgr, err := newTokenManager(tokenManagerOptions{
-			Log:             c.opts.Logger.With("token_type", "secret"),
-			Client:          readClient,
-			LoginClient:     loginClient,
-			Getter:          getSecret(newArgs),
-			OnToken:         c.exportSecret,
-			RefreshInterval: newArgs.RereadFrequency,
+			tokenSource: secretSource,
+			Log:         c.opts.Logger.With("token_type", "secret"),
 
 			ReadCounter:    c.metrics.secretReadTotal,
 			RefreshCounter: c.metrics.secretLeaseRenewalTotal,
+
+			OnToken: c.exportSecret,
 		})
 		if err != nil {
 			return err
 		}
 		c.secretManager = mgr
 	} else {
-		c.secretManager.SetSource(readClient, loginClient, getSecret(newArgs))
-		c.secretManager.SetRefreshInterval(newArgs.RereadFrequency)
+		c.secretManager.SetSource(secretSource)
 	}
 
 	return nil

@@ -28,6 +28,23 @@ var defaultRetryBackoff = backoff.Config{
 
 type getTokenFunc func(ctx context.Context, client *vault.Client) (*vault.Secret, error)
 
+// tokenSource is what a tokenManager needs to retrieve a token with one
+// configuration. It's always replaced as a whole.
+type tokenSource struct {
+	// Client is used by Getter and to renew the token. Nothing else may use it.
+	Client *vault.Client
+
+	// LoginClient is the client of the tokenManager which logs in. Client gets its
+	// auth token before every read. It must be nil if Getter logs in itself.
+	LoginClient *vault.Client
+
+	Getter getTokenFunc
+
+	// RefreshInterval is how often to retrieve the token again, separate from
+	// automatic renewal based on the token lease. 0 disables it.
+	RefreshInterval time.Duration
+}
+
 // A tokenManager retrieves and manages the lifecycle of tokens. tokenManager,
 // when running, will renew tokens before expiry, and will retrieve new tokens
 // once expired tokens can no longer be renewed.
@@ -36,20 +53,20 @@ type tokenManager struct {
 	refreshTicker *ticker
 	retryBackoff  backoff.Config
 	onToken       func(*vault.Secret) // Optional. Called with every new token.
-	onStateChange chan struct{}       // Written to when cli or token changes.
-	authReplaced  chan struct{}       // Written to when the auth token of loginCli was replaced.
+	onStateChange chan struct{}       // Written to when token changes.
+	authReplaced  chan struct{}       // Written to when the auth token of LoginClient was replaced.
 	onReplaced    func()              // Optional. Called when an expiring token was replaced.
 
 	readCounter    prometheus.Counter
 	refreshCounter prometheus.Counter
 
-	mut      sync.RWMutex
-	cli      *vault.Client // Used by getter and to renew token.
-	loginCli *vault.Client // Has the auth token to use with cli. Nil if getter logs in.
-	getter   getTokenFunc
-	token    *vault.Secret
+	mut       sync.RWMutex
+	source    tokenSource
+	sourceSet time.Time // When source was last replaced.
 
-	authToken string // The auth token which was used to retrieve token.
+	token     *vault.Secret
+	tokenCli  *vault.Client // The client which retrieved token, for renewing it.
+	authToken string        // The auth token which was used to retrieve token.
 
 	healthMut sync.RWMutex
 	health    component.Health
@@ -59,19 +76,11 @@ type tokenManager struct {
 }
 
 type tokenManagerOptions struct {
-	Log    *slog.Logger
-	Getter getTokenFunc
+	tokenSource
+
+	Log *slog.Logger
 
 	ReadCounter, RefreshCounter prometheus.Counter
-
-	// Client is used by Getter and to renew the token. Nothing else may use it.
-	Client *vault.Client
-
-	// LoginClient is the client of the tokenManager which logs in. Client gets its
-	// auth token before every read. It must be nil if Getter logs in itself.
-	LoginClient *vault.Client
-
-	RefreshInterval time.Duration
 
 	// OnToken is called with every token which was retrieved, except for one that
 	// is already outdated.
@@ -100,9 +109,7 @@ func newTokenManager(opts tokenManagerOptions) (*tokenManager, error) {
 		readCounter:    opts.ReadCounter,
 		refreshCounter: opts.RefreshCounter,
 
-		cli:      opts.Client,
-		loginCli: opts.LoginClient,
-		getter:   opts.Getter,
+		source: opts.tokenSource,
 	}
 	if err := tm.updateToken(ctx); err != nil {
 		return nil, fmt.Errorf("failed to get token: %w", err)
@@ -145,6 +152,7 @@ func (tm *tokenManager) updateTokenLocked(ctx context.Context) error {
 	}
 
 	tm.token = token
+	tm.tokenCli = tm.source.Client
 	tm.authToken = authToken
 	if tm.onToken != nil {
 		tm.onToken(token)
@@ -171,8 +179,9 @@ func (tm *tokenManager) updateTokenLocked(ctx context.Context) error {
 // the other until a lease has ended. A leased token is therefore already outdated
 // if the auth token was replaced while it was retrieved.
 func (tm *tokenManager) getToken(ctx context.Context) (*vault.Secret, string, error) {
-	if tm.loginCli == nil {
-		token, err := tm.getter(ctx, tm.cli)
+	source := tm.source
+	if source.LoginClient == nil {
+		token, err := source.Getter(ctx, source.Client)
 		if err == nil {
 			tm.readCounter.Inc()
 		}
@@ -182,10 +191,10 @@ func (tm *tokenManager) getToken(ctx context.Context) (*vault.Secret, string, er
 	// Only try twice, because the caller has to report the failure and slow down
 	// if this keeps happening.
 	for range 2 {
-		authToken := tm.loginCli.Token()
-		tm.cli.SetToken(authToken)
+		authToken := source.LoginClient.Token()
+		source.Client.SetToken(authToken)
 
-		token, err := tm.getter(ctx, tm.cli)
+		token, err := source.Getter(ctx, source.Client)
 		if err != nil {
 			return nil, "", err
 		}
@@ -240,10 +249,8 @@ func (tm *tokenManager) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 
-		case <-tm.refreshTicker.Chan():
-			tm.log.Info("refreshing token")
-			// Error is handled via setting health and debug info.
-			_ = tm.updateToken(ctx)
+		case tick := <-tm.refreshTicker.Chan():
+			tm.refresh(ctx, tick)
 
 		case <-tm.authReplaced:
 			current = tm.updateLifecycle(ctx, current, false)
@@ -252,6 +259,21 @@ func (tm *tokenManager) Run(ctx context.Context) {
 			current = tm.updateLifecycle(ctx, current, true)
 		}
 	}
+}
+
+// refresh updates the token because of a tick of refreshTicker. It ignores a tick
+// from before the source was replaced, because that already updated the token and
+// the interval may have changed.
+func (tm *tokenManager) refresh(ctx context.Context, tick time.Time) {
+	tm.mut.Lock()
+	defer tm.mut.Unlock()
+
+	if tick.Before(tm.sourceSet) {
+		return
+	}
+	tm.log.Info("refreshing token")
+	// Error is handled via setting health and debug info.
+	_ = tm.updateTokenLocked(ctx)
 }
 
 // lifecycle is the background work for the current token: either renewing it, or
@@ -305,7 +327,8 @@ func (tm *tokenManager) updateLifecycle(ctx context.Context, previous lifecycle,
 // auth token that is no longer in use. Vault revokes a lease together with
 // the auth token that created it. mut must be held.
 func (tm *tokenManager) leasedToEarlierAuth(token *vault.Secret, authToken string) bool {
-	return tm.loginCli != nil && token != nil && token.LeaseID != "" && authToken != tm.loginCli.Token()
+	loginCli := tm.source.LoginClient
+	return loginCli != nil && token != nil && token.LeaseID != "" && authToken != loginCli.Token()
 }
 
 func (tm *tokenManager) updateHealth(h component.Health) {
@@ -341,7 +364,7 @@ func (tm *tokenManager) startLifecycleWatcher(ctx context.Context) {
 		return
 	}
 
-	lw, err := tm.cli.NewLifetimeWatcher(&vault.LifetimeWatcherInput{
+	lw, err := tm.tokenCli.NewLifetimeWatcher(&vault.LifetimeWatcherInput{
 		Secret:        token,
 		RenewBehavior: vault.RenewBehaviorIgnoreErrors,
 	})
@@ -395,29 +418,22 @@ func needsLifecycleWatcher(secret *vault.Secret) bool {
 	return secret.LeaseID != "" && (secret.Renewable || secret.LeaseDuration > 0)
 }
 
-// SetSource updates the clients of the tokenManager together with the function
-// which uses them to retrieve the token, so that a token is never retrieved with
-// the client of one configuration and the arguments of another. This will force
-// a new retrieval of the token. See tokenManagerOptions for the arguments.
-func (tm *tokenManager) SetSource(cli, loginCli *vault.Client, getter getTokenFunc) {
+// SetSource replaces the source of the token, and forces a new retrieval of the
+// token.
+func (tm *tokenManager) SetSource(source tokenSource) {
 	tm.mut.Lock()
 	defer tm.mut.Unlock()
 
-	tm.cli = cli
-	tm.loginCli = loginCli
-	tm.getter = getter
+	tm.source = source
 
 	ctx, cancel := context.WithTimeout(context.Background(), tokenManagerInitializeTimeout)
 	defer cancel()
 
 	// Error is handled via setting health and debug info.
 	_ = tm.updateTokenLocked(ctx)
-}
 
-// SetRefreshInterval sets a forced refresh interval, separate from automatic
-// renewal based on the token lease.
-func (tm *tokenManager) SetRefreshInterval(interval time.Duration) {
-	tm.refreshTicker.Reset(interval)
+	tm.refreshTicker.Reset(source.RefreshInterval)
+	tm.sourceSet = time.Now()
 }
 
 // CurrentHealth returns the health of the tokenManager.
