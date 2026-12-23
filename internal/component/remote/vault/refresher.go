@@ -28,17 +28,6 @@ var defaultRetryBackoff = backoff.Config{
 
 type getTokenFunc func(ctx context.Context, client *vault.Client) (*vault.Secret, error)
 
-// sharedClient is a Vault client which is shared by the tokenManager that logs
-// in with it and the one that reads the secret.
-type sharedClient struct {
-	*vault.Client
-
-	// loginMut is locked for writing during a login, and for reading while a
-	// secret is retrieved. A secret is therefore always leased to the auth token
-	// that Client had when the read started.
-	loginMut sync.RWMutex
-}
-
 // A tokenManager retrieves and manages the lifecycle of tokens. tokenManager,
 // when running, will renew tokens before expiry, and will retrieve new tokens
 // once expired tokens can no longer be renewed.
@@ -46,20 +35,21 @@ type tokenManager struct {
 	log           *slog.Logger
 	refreshTicker *ticker
 	retryBackoff  backoff.Config
-	login         bool          // Whether getter logs in, instead of reading a secret.
-	onStateChange chan struct{} // Written to when cli or token changes.
-	authReplaced  chan struct{} // Written to when the auth token of cli was replaced.
-	onReplaced    func()        // Optional. Called when an expiring token was replaced.
+	login         bool                // Whether getter logs in, instead of reading a secret.
+	onToken       func(*vault.Secret) // Optional. Called with every new token.
+	onStateChange chan struct{}       // Written to when cli or token changes.
+	authReplaced  chan struct{}       // Written to when the auth token of cli was replaced.
+	onReplaced    func()              // Optional. Called when an expiring token was replaced.
 
 	readCounter    prometheus.Counter
 	refreshCounter prometheus.Counter
 
 	mut    sync.RWMutex
-	cli    *sharedClient
+	cli    *vault.Client
 	getter getTokenFunc
 	token  *vault.Secret
 
-	authToken string // The auth token which cli used to retrieve token.
+	authToken string // The auth token which was used to retrieve token.
 
 	healthMut sync.RWMutex
 	health    component.Health
@@ -74,11 +64,15 @@ type tokenManagerOptions struct {
 
 	ReadCounter, RefreshCounter prometheus.Counter
 
-	Client          *sharedClient
+	Client          *vault.Client
 	RefreshInterval time.Duration
 
-	// Login must be true if Getter logs in with Client.
+	// Login must be true if Getter logs in. Client then gets the auth token.
 	Login bool
+
+	// OnToken is called with every token which was retrieved, except for one that
+	// is already outdated.
+	OnToken func(*vault.Secret)
 
 	// OnReplaced is called after a token that could no longer be renewed was
 	// replaced by a new one. It must not block.
@@ -96,6 +90,7 @@ func newTokenManager(opts tokenManagerOptions) (*tokenManager, error) {
 		refreshTicker: newTicker(opts.RefreshInterval),
 		retryBackoff:  defaultRetryBackoff,
 		login:         opts.Login,
+		onToken:       opts.OnToken,
 		onStateChange: make(chan struct{}, 1),
 		authReplaced:  make(chan struct{}, 1),
 		onReplaced:    opts.OnReplaced,
@@ -146,10 +141,11 @@ func (tm *tokenManager) updateTokenLocked(ctx context.Context) error {
 		return err
 	}
 
-	tm.readCounter.Inc()
-
 	tm.token = token
 	tm.authToken = authToken
+	if tm.onToken != nil {
+		tm.onToken(token)
+	}
 
 	tm.updateHealth(component.Health{
 		Health:     component.HealthTypeHealthy,
@@ -166,19 +162,34 @@ func (tm *tokenManager) updateTokenLocked(ctx context.Context) error {
 }
 
 // getToken retrieves a token, and returns it with the auth token which was used
-// to read it. mut must be held.
+// to retrieve it. mut must be held.
+//
+// Every request uses its own copy of the client, because the auth token of the
+// client can be replaced at any time. Logins and reads don't wait for each
+// other, so that a slow one can't hold up the other until a lease has ended.
 func (tm *tokenManager) getToken(ctx context.Context) (*vault.Secret, string, error) {
-	if tm.login {
-		tm.cli.loginMut.Lock()
-		defer tm.cli.loginMut.Unlock()
-	} else {
-		tm.cli.loginMut.RLock()
-		defer tm.cli.loginMut.RUnlock()
-	}
+	for {
+		cli, err := tm.cli.CloneWithHeaders()
+		if err != nil {
+			return nil, "", err
+		}
+		authToken := tm.cli.Token()
+		cli.SetToken(authToken)
 
-	authToken := tm.cli.Token()
-	token, err := tm.getter(ctx, tm.cli.Client)
-	return token, authToken, err
+		token, err := tm.getter(ctx, cli)
+		if err != nil {
+			return nil, "", err
+		}
+		tm.readCounter.Inc()
+
+		if tm.login {
+			tm.cli.SetToken(cli.Token())
+		} else if tm.leasedToEarlierAuth(token, authToken) {
+			tm.log.Info("retrieving token again because the auth token was replaced in the meantime")
+			continue
+		}
+		return token, authToken, nil
+	}
 }
 
 // updateTokenWithRetry calls updateToken until it succeeds or ctx is canceled.
@@ -257,7 +268,7 @@ func (tm *tokenManager) updateLifecycle(ctx context.Context, previous lifecycle,
 	default:
 	}
 
-	replace := tm.leasedToEarlierAuth()
+	replace := tm.leasedToEarlierAuth(tm.token, tm.authToken)
 	if !changed && (!replace || previous.replacing) {
 		return previous
 	}
@@ -275,11 +286,11 @@ func (tm *tokenManager) updateLifecycle(ctx context.Context, previous lifecycle,
 	return lifecycle{cancel: cancel, replacing: replace}
 }
 
-// leasedToEarlierAuth returns whether the token has a lease which was created by
-// an auth token that the client no longer uses. Vault revokes a lease together
-// with the auth token that created it. mut must be held.
-func (tm *tokenManager) leasedToEarlierAuth() bool {
-	return tm.token != nil && tm.token.LeaseID != "" && tm.authToken != tm.cli.Token()
+// leasedToEarlierAuth returns whether token has a lease which was created by an
+// auth token that the client no longer uses. Vault revokes a lease together with
+// the auth token that created it. mut must be held.
+func (tm *tokenManager) leasedToEarlierAuth(token *vault.Secret, authToken string) bool {
+	return token != nil && token.LeaseID != "" && authToken != tm.cli.Token()
 }
 
 func (tm *tokenManager) updateHealth(h component.Health) {
@@ -294,6 +305,17 @@ func (tm *tokenManager) updateDebugInfo(token *vault.Secret, updateTime time.Tim
 	defer tm.debugMut.Unlock()
 
 	tm.debugInfo = getSecretInfo(token, updateTime)
+}
+
+// updateRenewedDebugInfo updates the debug info after token was renewed, unless
+// it was replaced in the meantime.
+func (tm *tokenManager) updateRenewedDebugInfo(token *vault.Secret, renewedAt time.Time) {
+	tm.mut.RLock()
+	defer tm.mut.RUnlock()
+
+	if tm.token == token {
+		tm.updateDebugInfo(token, renewedAt)
+	}
 }
 
 // startLifecycleWatcher renews the current token until ctx is canceled, and
@@ -337,7 +359,7 @@ func (tm *tokenManager) startLifecycleWatcher(ctx context.Context) {
 			case output := <-lw.RenewCh():
 				tm.refreshCounter.Inc()
 				tm.log.Debug("token has renewed")
-				tm.updateDebugInfo(token, output.RenewedAt)
+				tm.updateRenewedDebugInfo(token, output.RenewedAt)
 			}
 		}
 	}()
@@ -362,7 +384,7 @@ func needsLifecycleWatcher(secret *vault.Secret) bool {
 // which uses it to retrieve the token, so that a token is never retrieved with
 // the client of one configuration and the arguments of another. This will force
 // a new retrieval of the token.
-func (tm *tokenManager) SetSource(cli *sharedClient, getter getTokenFunc) {
+func (tm *tokenManager) SetSource(cli *vault.Client, getter getTokenFunc) {
 	tm.mut.Lock()
 	defer tm.mut.Unlock()
 

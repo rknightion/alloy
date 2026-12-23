@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,7 +45,7 @@ func Test_tokenManager_RetriesAfterExpiredLeaseCannotBeReplaced(t *testing.T) {
 
 	tm, err := newTokenManager(tokenManagerOptions{
 		Log:            util.TestLogger(t),
-		Client:         &sharedClient{Client: cli},
+		Client:         cli,
 		Getter:         getter,
 		ReadCounter:    prometheus.NewCounter(prometheus.CounterOpts{Name: "reads"}),
 		RefreshCounter: prometheus.NewCounter(prometheus.CounterOpts{Name: "refreshes"}),
@@ -70,7 +71,7 @@ func Test_tokenManager_CanceledUpdateKeepsHealth(t *testing.T) {
 
 	tm, err := newTokenManager(tokenManagerOptions{
 		Log:    util.TestLogger(t),
-		Client: &sharedClient{Client: cli},
+		Client: cli,
 		Getter: func(ctx context.Context, _ *vault.Client) (*vault.Secret, error) {
 			return &vault.Secret{}, ctx.Err()
 		},
@@ -123,18 +124,19 @@ func Test_tokenManager_ReplacesSecretOfEarlierLogin(t *testing.T) {
 	})
 }
 
-// Test_tokenManager_LoginWaitsForRead checks a login which is due while a secret
-// is read. The secret must be replaced after the login, even if that fails at
-// first.
-func Test_tokenManager_LoginWaitsForRead(t *testing.T) {
-	reading, finishRead := make(chan struct{}), make(chan struct{})
+// Test_tokenManager_LoginDuringRead checks a login which happens while a secret
+// is read. The result of that read is already outdated, so it must be replaced
+// without being exported, even if replacing it fails at first.
+func Test_tokenManager_LoginDuringRead(t *testing.T) {
+	reading, finishRead := newGate(), newGate()
+	defer finishRead.open()
 	v := &fakeVault{
 		login: func(n int64) (int, vaultReply) { return loginReply(n, 3600) },
 		read: func(n int64, auth string) (int, vaultReply) {
 			switch n {
 			case 2:
-				close(reading)
-				<-finishRead
+				reading.open()
+				finishRead.wait()
 			case 3:
 				return http.StatusForbidden, vaultReply{"errors": []string{"try again"}}
 			}
@@ -145,26 +147,80 @@ func Test_tokenManager_LoginWaitsForRead(t *testing.T) {
 	require.NoError(t, err)
 
 	// Do what the lifecycle watchers do when both leases end.
-	done := make(chan struct{}, 2)
-	go func() {
-		c.secretManager.updateTokenWithRetry(t.Context())
-		done <- struct{}{}
-	}()
-	<-reading
-	go func() {
-		c.authManager.updateTokenWithRetry(t.Context())
-		c.authManager.onReplaced()
-		done <- struct{}{}
-	}()
+	go c.secretManager.updateTokenWithRetry(t.Context())
+	reading.wait()
+	require.True(t, c.authManager.updateTokenWithRetry(t.Context()))
+	c.authManager.onReplaced()
+	finishRead.open()
 
-	require.Never(t, func() bool { return v.logins.Load() > 1 }, 100*time.Millisecond, 10*time.Millisecond,
-		"logged in while a secret was read")
-	close(finishRead)
-	<-done
-	<-done
-
-	requireExports(t, c, v, "user-1/login-1", "user-2/login-1", "user-4/login-2")
+	requireExports(t, c, v, "user-1/login-1", "user-4/login-2")
+	require.EqualValues(t, 4, v.reads.Load())
 }
+
+// Test_tokenManager_ReadDuringLogin checks that a login which hangs doesn't stop
+// the secret from being read.
+func Test_tokenManager_ReadDuringLogin(t *testing.T) {
+	loggingIn, finishLogin := newGate(), newGate()
+	defer finishLogin.open()
+	v := &fakeVault{
+		login: func(n int64) (int, vaultReply) {
+			if n == 2 {
+				loggingIn.open()
+				finishLogin.wait()
+			}
+			return loginReply(n, 3600)
+		},
+		read: func(n int64, auth string) (int, vaultReply) { return leaseReply(n, auth, 3600) },
+	}
+	c, err := v.start(t)
+	require.NoError(t, err)
+
+	go c.authManager.updateTokenWithRetry(t.Context())
+	loggingIn.wait()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, c.secretManager.updateToken(ctx))
+	require.Equal(t, []string{"user-1/login-1", "user-2/login-1"}, v.exported())
+}
+
+// Test_tokenManager_RenewedDebugInfo checks that a late renewal of an earlier
+// token doesn't replace the debug info of the current one.
+func Test_tokenManager_RenewedDebugInfo(t *testing.T) {
+	cli, err := vault.NewClient(vault.DefaultConfig())
+	require.NoError(t, err)
+
+	var calls atomic.Int32
+	tm, err := newTokenManager(tokenManagerOptions{
+		Log:    util.TestLogger(t),
+		Client: cli,
+		Getter: func(context.Context, *vault.Client) (*vault.Secret, error) {
+			return &vault.Secret{RequestID: fmt.Sprintf("request-%d", calls.Inc())}, nil
+		},
+		ReadCounter:    prometheus.NewCounter(prometheus.CounterOpts{Name: "reads"}),
+		RefreshCounter: prometheus.NewCounter(prometheus.CounterOpts{Name: "refreshes"}),
+	})
+	require.NoError(t, err)
+
+	earlier := tm.token
+	require.NoError(t, tm.updateToken(t.Context()))
+	tm.updateRenewedDebugInfo(earlier, time.Now())
+	require.Equal(t, "request-2", tm.DebugInfo().LatestRequestID)
+}
+
+// gate blocks wait until it's opened. Tests must defer open, so that a failure
+// doesn't leave a request hanging, which would block closing the server.
+type gate struct {
+	ch   chan struct{}
+	open func()
+}
+
+func newGate() gate {
+	ch := make(chan struct{})
+	return gate{ch: ch, open: sync.OnceFunc(func() { close(ch) })}
+}
+
+func (g gate) wait() { <-g.ch }
 
 // requireExports waits until the component is healthy and made the wanted
 // exports, and checks that it doesn't make others.

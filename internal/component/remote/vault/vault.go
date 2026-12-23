@@ -212,11 +212,10 @@ func (c *Component) Run(ctx context.Context) error {
 func (c *Component) Update(args component.Arguments) error {
 	newArgs := args.(Arguments)
 
-	cli, err := newArgs.client()
+	newClient, err := newArgs.client()
 	if err != nil {
 		return err
 	}
-	newClient := &sharedClient{Client: cli}
 
 	// Configure the token manager for authentication tokens and secrets.
 	// authManager *must* be configured first to ensure that the client is
@@ -248,7 +247,8 @@ func (c *Component) Update(args component.Arguments) error {
 		mgr, err := newTokenManager(tokenManagerOptions{
 			Log:             c.opts.Logger.With("token_type", "secret"),
 			Client:          newClient,
-			Getter:          c.getSecret(newArgs),
+			Getter:          getSecret(newArgs),
+			OnToken:         c.exportSecret,
 			RefreshInterval: newArgs.RereadFrequency,
 
 			ReadCounter:    c.metrics.secretReadTotal,
@@ -259,7 +259,7 @@ func (c *Component) Update(args component.Arguments) error {
 		}
 		c.secretManager = mgr
 	} else {
-		c.secretManager.SetSource(newClient, c.getSecret(newArgs))
+		c.secretManager.SetSource(newClient, getSecret(newArgs))
 		c.secretManager.SetRefreshInterval(newArgs.RereadFrequency)
 	}
 
@@ -274,20 +274,10 @@ func getAuthToken(args Arguments) getTokenFunc {
 	}
 }
 
-// getSecret returns a function which reads and exports the secret configured by
-// args.
-func (c *Component) getSecret(args Arguments) getTokenFunc {
+// getSecret returns a function which reads the secret configured by args.
+func getSecret(args Arguments) getTokenFunc {
 	return func(ctx context.Context, cli *vault.Client) (*vault.Secret, error) {
-		store := args.secretStore(cli)
-		secret, err := store.Read(ctx, &args)
-		if err != nil {
-			return nil, err
-		}
-
-		// Export the secret so other components can use it.
-		c.exportSecret(secret)
-
-		return secret, nil
+		return args.secretStore(cli).Read(ctx, &args)
 	}
 }
 

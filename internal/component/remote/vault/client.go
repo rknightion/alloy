@@ -14,7 +14,7 @@ type secretStore interface {
 	Read(ctx context.Context, args *Arguments) (*vault.Secret, error)
 }
 
-// logicalStore reads a path exactly as given. It supports any secrets engine
+// logicalStore reads a Vault API path without interpreting the response. It supports any secrets engine
 // that returns a secret from a read, including engines that issue dynamic
 // credentials under a lease.
 type logicalStore struct{ c *vault.Client }
