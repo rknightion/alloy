@@ -212,7 +212,12 @@ func (c *Component) Run(ctx context.Context) error {
 func (c *Component) Update(args component.Arguments) error {
 	newArgs := args.(Arguments)
 
-	newClient, err := newArgs.client()
+	// Logins and reads can happen at the same time, so each has its own client.
+	loginClient, err := newArgs.client()
+	if err != nil {
+		return err
+	}
+	readClient, err := newArgs.client()
 	if err != nil {
 		return err
 	}
@@ -226,9 +231,8 @@ func (c *Component) Update(args component.Arguments) error {
 		// support refreshing the auth token on an interval.
 		mgr, err := newTokenManager(tokenManagerOptions{
 			Log:    c.opts.Logger.With("token_type", "auth"),
-			Client: newClient,
+			Client: loginClient,
 			Getter: getAuthToken(newArgs),
-			Login:  true,
 
 			ReadCounter:    c.metrics.authTotal,
 			RefreshCounter: c.metrics.authLeaseRenewalTotal,
@@ -240,13 +244,14 @@ func (c *Component) Update(args component.Arguments) error {
 		}
 		c.authManager = mgr
 	} else {
-		c.authManager.SetSource(newClient, getAuthToken(newArgs))
+		c.authManager.SetSource(loginClient, nil, getAuthToken(newArgs))
 	}
 
 	if c.secretManager == nil {
 		mgr, err := newTokenManager(tokenManagerOptions{
 			Log:             c.opts.Logger.With("token_type", "secret"),
-			Client:          newClient,
+			Client:          readClient,
+			LoginClient:     loginClient,
 			Getter:          getSecret(newArgs),
 			OnToken:         c.exportSecret,
 			RefreshInterval: newArgs.RereadFrequency,
@@ -259,7 +264,7 @@ func (c *Component) Update(args component.Arguments) error {
 		}
 		c.secretManager = mgr
 	} else {
-		c.secretManager.SetSource(newClient, getSecret(newArgs))
+		c.secretManager.SetSource(readClient, loginClient, getSecret(newArgs))
 		c.secretManager.SetRefreshInterval(newArgs.RereadFrequency)
 	}
 

@@ -3,8 +3,10 @@ package vault
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -24,13 +26,15 @@ import (
 // response of the nth login and the nth read of database/creds/app, counted
 // from 1. auth is the auth token which was used for the read.
 type fakeVault struct {
-	login func(n int64) (int, vaultReply)
-	read  func(n int64, auth string) (int, vaultReply)
+	login  func(n int64) (int, vaultReply)
+	read   func(n int64, auth string) (int, vaultReply)
+	socket string // Optional. The path of a Unix socket to listen on.
 
 	logins, reads atomic.Int64
 
 	mut     sync.Mutex
 	exports []map[string]alloytypes.Secret // Every export of the component.
+	auths   []string                       // The auth token of every read.
 }
 
 type vaultReply map[string]any
@@ -62,10 +66,19 @@ func (v *fakeVault) exported() []string {
 	return res
 }
 
+// readLogins returns the auth token which each read was made with.
+func (v *fakeVault) readLogins() []string {
+	v.mut.Lock()
+	defer v.mut.Unlock()
+
+	return slices.Clone(v.auths)
+}
+
 // start creates remote.vault with read_mode set to logical and runs it in the
 // background.
 func (v *fakeVault) start(t *testing.T) (*Component, error) {
 	t.Helper()
+	clearVaultEnv(t)
 
 	reply := func(w http.ResponseWriter, status int, body vaultReply) {
 		w.WriteHeader(status)
@@ -77,10 +90,24 @@ func (v *fakeVault) start(t *testing.T) (*Component, error) {
 		reply(w, status, body)
 	})
 	mux.HandleFunc("GET /v1/database/creds/app", func(w http.ResponseWriter, r *http.Request) {
-		status, body := v.read(v.reads.Inc(), r.Header.Get("X-Vault-Token"))
+		auth := r.Header.Get("X-Vault-Token")
+		v.mut.Lock()
+		v.auths = append(v.auths, auth)
+		v.mut.Unlock()
+
+		status, body := v.read(v.reads.Inc(), auth)
 		reply(w, status, body)
 	})
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewUnstartedServer(mux)
+	address := "http://" + srv.Listener.Addr().String()
+	if v.socket != "" {
+		listener, err := net.Listen("unix", v.socket)
+		require.NoError(t, err)
+		require.NoError(t, srv.Listener.Close())
+		srv.Listener = listener
+		address = "unix://" + v.socket
+	}
+	srv.Start()
 	t.Cleanup(srv.Close)
 
 	var args Arguments
@@ -93,7 +120,7 @@ func (v *fakeVault) start(t *testing.T) (*Component, error) {
 			path = "auth/fake/login"
 			data = {}
 		}
-	`, srv.URL), &args))
+	`, address), &args))
 
 	c, err := New(component.Options{
 		ID:         "remote.vault.test",

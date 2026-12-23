@@ -355,7 +355,8 @@ prometheus.remote_write "prod" {
 ### Use a dynamic database credential
 
 This example reads a PostgreSQL login from the database secrets engine.
-`remote.vault` renews the lease of the credential, and requests a new credential when the lease can't be renewed any longer:
+`remote.vault` renews the lease of the credential, and requests a new credential when the lease can't be renewed any longer.
+The example assumes that the username and password don't contain spaces, which `prometheus.exporter.postgres` doesn't support:
 
 ```alloy
 remote.vault "postgres" {
